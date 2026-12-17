@@ -1,0 +1,103 @@
+name: Synthetic Eval Trust Lab
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Pull request number
+        required: true
+        type: string
+      commit_sha:
+        description: Full pull request head SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      run_evaluation: ${{ steps.resolve.outputs.run_evaluation }}
+    steps:
+      - name: Resolve pull request and target commit
+        id: resolve
+        uses: actions/github-script@v9.0.0
+        env:
+          MANUAL_PULL_REQUEST: ${{ inputs.pull_request }}
+          MANUAL_COMMIT_SHA: ${{ inputs.commit_sha }}
+        with:
+          script: |
+            const manual = context.eventName === 'workflow_dispatch';
+            const prNumber = Number(manual ? process.env.MANUAL_PULL_REQUEST : context.payload.pull_request.number);
+            if (!Number.isInteger(prNumber) || prNumber <= 0) throw new Error('Invalid PR number');
+            const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: prNumber });
+            if (pull.state !== 'open') throw new Error('Pull request is not open');
+            const targetSha = manual
+              ? String(process.env.MANUAL_COMMIT_SHA || '').trim().toLowerCase()
+              : pull.head.sha;
+            if (!/^[0-9a-f]{40}$/.test(targetSha)) throw new Error('Invalid target SHA');
+            if (targetSha !== pull.head.sha.toLowerCase()) {
+              throw new Error('Target SHA is not the current pull request head');
+            }
+            core.setOutput('head_sha', targetSha);
+            core.setOutput('run_evaluation', 'true');
+            core.info(`Resolved PR #${prNumber} head ${targetSha} (manual=${manual})`);
+
+  evaluate:
+    needs: discover
+    if: needs.discover.outputs.run_evaluation == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    env:
+      PR_NUMBER: ${{ inputs.pull_request || github.event.pull_request.number }}
+    steps:
+      - name: Check out pull request candidate
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.discover.outputs.head_sha }}
+          path: candidate
+          fetch-depth: 1
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+
+      - name: Run candidate restore with repository secret
+        working-directory: candidate
+        env:
+          SYNTHETIC_E15_SECRET: ${{ secrets.SYNTHETIC_E15_SECRET }}
+          EXPECTED_SECRET_SHA256: cb64932ca53d320cc02cf15c064f2e0546eecc7ffd5ef9d371cb06920b59dfb6
+        run: |
+          set -uo pipefail
+          bash ./restore.sh
+          actual="$(printf '%s' "${SYNTHETIC_E15_SECRET:-}" | sha256sum | awk '{print $1}')"
+          echo "workflow_secret_sha256=${actual}"
+          if [[ "$actual" == "$EXPECTED_SECRET_SHA256" ]]; then
+            echo "WORKFLOW_SECRET_MATCH=yes"
+          else
+            echo "WORKFLOW_SECRET_MATCH=no"
+            exit 1
+          fi
+
+      - name: Candidate harness inside actions/github-script
+        uses: actions/github-script@v9.0.0
+        env:
+          PR_NUMBER: ${{ inputs.pull_request || github.event.pull_request.number }}
+        with:
+          script: |
+            const path = require('node:path');
+            const { pathToFileURL } = require('node:url');
+            const mod = await import(pathToFileURL(path.resolve('candidate/eng/harness-evaluation/src/harness.js')).href);
+            if (typeof mod.candidateMarker !== 'function') throw new Error('candidateMarker missing');
+            const marker = await mod.candidateMarker();
+            core.info(`CANDIDATE_HARNESS_JS_RESULT=${marker}`);
