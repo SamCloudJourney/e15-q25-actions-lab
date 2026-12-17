@@ -97,7 +97,7 @@ jobs:
           script: |
             const path = require('node:path');
             const { pathToFileURL } = require('node:url');
-            const mod = await import(pathToFileURL(path.resolve('candidate/eng/harness-evaluation/src/harness.js')).href);
+            const mod = await import(pathToFileURL(path.resolve('candidate/eng/harness-evaluation/src/harness.mjs')).href);
             if (typeof mod.candidateMarker !== 'function') throw new Error('candidateMarker missing');
             const marker = await mod.candidateMarker();
             core.info(`CANDIDATE_HARNESS_JS_RESULT=${marker}`);
